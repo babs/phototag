@@ -8,6 +8,6 @@
     "watch": "esbuild static/src/main.js --bundle --outfile=static/ui.js --target=es2020 --format=iife --legal-comments=none --watch"
   },
   "devDependencies": {
-    "esbuild": "^0.24.2"
+    "esbuild": "^0.28.1"
   }
 }
