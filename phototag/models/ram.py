@@ -1,3 +1,5 @@
+import functools
+import importlib
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,59 @@ def _resolve_device(device: str) -> str:
     return device
 
 
+@functools.cache
+def _patch_transformers_for_ram() -> None:
+    """Adapt RAM's vendored transformers 4.x BERT code to transformers 5 (RAM upstream is unmaintained)."""
+    import torch
+    import transformers.modeling_utils as mu
+    import transformers.pytorch_utils as pu
+    from transformers import BertTokenizer
+
+    def no_head_pruning(*_args: Any, **_kwargs: Any) -> Any:
+        raise NotImplementedError("RAM head pruning is unsupported on transformers 5")
+
+    # Must run before `ram` is imported: bert.py imports these names from `modeling_utils`.
+    for name in ("apply_chunking_to_forward", "find_pruneable_heads_and_indices", "prune_linear_layer"):
+        setattr(mu, name, getattr(pu, name, no_head_pruning))
+
+    from ram.models.bert import BertModel, BertPreTrainedModel
+
+    def invert_attention_mask(self: Any, mask: Any) -> Any:
+        ext = mask[:, None, None, :] if mask.dim() == 2 else mask[:, None, :, :]
+        ext = ext.to(dtype=self.dtype)
+        return (1.0 - ext) * torch.finfo(self.dtype).min
+
+    def get_head_mask(self: Any, head_mask: Any, num_hidden_layers: int) -> list[None]:
+        if head_mask is not None:
+            raise NotImplementedError("RAM head_mask is unsupported on transformers 5")
+        return [None] * num_hidden_layers
+
+    base_init_weights = BertPreTrainedModel.init_weights
+
+    # RAM calls `init_weights()` directly; v5 needs `post_init()` first, which re-enters here.
+    def init_weights(self: Any) -> None:
+        if "all_tied_weights_keys" in self.__dict__:
+            base_init_weights(self)
+        else:
+            self.post_init()
+
+    BertModel.invert_attention_mask = invert_attention_mask
+    BertModel.get_head_mask = get_head_mask
+    BertPreTrainedModel.init_weights = init_weights
+
+    # RAM's init_tokenizer reads `additional_special_tokens_ids`, removed in transformers 5.
+    def init_tokenizer(text_encoder_type: str = "bert-base-uncased") -> Any:
+        tok = BertTokenizer.from_pretrained(text_encoder_type)
+        tok.add_special_tokens({"bos_token": "[DEC]"})
+        tok.add_special_tokens({"additional_special_tokens": ["[ENC]"]})
+        tok.enc_token_id = tok.convert_tokens_to_ids("[ENC]")
+        return tok
+
+    # `ram.models.ram_plus` as an attribute is the factory function, not the module.
+    ram_plus_module: Any = importlib.import_module("ram.models.ram_plus")
+    ram_plus_module.init_tokenizer = init_tokenizer
+
+
 class RamTagger:
     """RAM++ wrapper. Heavy imports are local so the CLI works without the [ram] extra."""
 
@@ -26,15 +81,7 @@ class RamTagger:
         threshold: float = 0.68,
         device: str = "auto",
     ) -> None:
-        # RAM imports `apply_chunking_to_forward` etc. from `transformers.modeling_utils`,
-        # but they moved to `transformers.pytorch_utils` in transformers >=4.30. Re-export
-        # them at the old location so RAM's bert.py can import without modification.
-        import transformers.modeling_utils as _mu
-        import transformers.pytorch_utils as _pu
-
-        for _name in ("apply_chunking_to_forward", "find_pruneable_heads_and_indices", "prune_linear_layer"):
-            if not hasattr(_mu, _name) and hasattr(_pu, _name):
-                setattr(_mu, _name, getattr(_pu, _name))
+        _patch_transformers_for_ram()
 
         import torch
         from ram import get_transform
